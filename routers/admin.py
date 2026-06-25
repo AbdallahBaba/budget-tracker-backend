@@ -11,7 +11,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["Admin"])
 
 # ── Authorised admin usernames ─────────────────────────────────────────────────
-ADMIN_USERNAMES = {"babs_admin", "halima_admin"}
+ADMIN_USERNAMES = {"Baba", "Hali"}
 
 
 def _require_admin(user_id: int = Depends(get_current_user)) -> int:
