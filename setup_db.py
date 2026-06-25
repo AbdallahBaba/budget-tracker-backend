@@ -27,22 +27,6 @@ cur  = conn.cursor(dictionary=True)
 print("\n[1] Creating tables if missing...")
 
 tables = {
-    "incomes": """
-        CREATE TABLE IF NOT EXISTS incomes (
-            id INT AUTO_INCREMENT PRIMARY KEY,
-            user_id INT NOT NULL,
-            category_id INT,
-            amount DECIMAL(12,2) NOT NULL,
-            source VARCHAR(255),
-            date DATE NOT NULL,
-            note TEXT,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
-            FOREIGN KEY (category_id) REFERENCES categories(id) ON DELETE SET NULL,
-            INDEX idx_inc_user_date (user_id, date)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-    """,
     "expenses": """
         CREATE TABLE IF NOT EXISTS expenses (
             id INT AUTO_INCREMENT PRIMARY KEY,
@@ -58,11 +42,26 @@ tables = {
             INDEX idx_exp_user_date (user_id, date)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     """,
+    "budgets": """
+        CREATE TABLE IF NOT EXISTS budgets (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            user_id INT NOT NULL,
+            category_id INT NOT NULL,
+            start_date DATE NOT NULL,
+            end_date DATE NOT NULL,
+            amount DECIMAL(10,2) NOT NULL,
+            alert_threshold TINYINT UNSIGNED NOT NULL DEFAULT 80,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+            FOREIGN KEY (category_id) REFERENCES categories(id) ON DELETE CASCADE,
+            INDEX idx_user_dates (user_id, start_date, end_date)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
     "recurring_transactions": """
         CREATE TABLE IF NOT EXISTS recurring_transactions (
             id INT AUTO_INCREMENT PRIMARY KEY,
             user_id INT NOT NULL,
-            type ENUM('income','expense') NOT NULL,
+            type ENUM('expense') NOT NULL DEFAULT 'expense',
             category_id INT,
             amount DECIMAL(12,2) NOT NULL,
             description TEXT,
@@ -93,27 +92,21 @@ cnt = cur.fetchone()["cnt"]
 
 if cnt == 0:
     cats = [
-        ("Salary",         "income",  "money"),
-        ("Freelance",      "income",  "laptop"),
-        ("Business",       "income",  "business"),
-        ("Investment",     "income",  "trending_up"),
-        ("Gift",           "income",  "card_giftcard"),
-        ("Other Income",   "income",  "attach_money"),
-        ("Food & Dining",  "expense", "restaurant"),
-        ("Transportation", "expense", "directions_car"),
-        ("Shopping",       "expense", "shopping_cart"),
-        ("Entertainment",  "expense", "movie"),
-        ("Utilities",      "expense", "bolt"),
-        ("Healthcare",     "expense", "local_hospital"),
-        ("Education",      "expense", "school"),
-        ("Rent",           "expense", "home"),
-        ("Savings",        "expense", "savings"),
-        ("Other Expense",  "expense", "payments"),
+        ("Food & Dining",  "restaurant"),
+        ("Transportation", "directions_car"),
+        ("Shopping",       "shopping_cart"),
+        ("Entertainment",  "movie"),
+        ("Utilities",      "bolt"),
+        ("Healthcare",     "local_hospital"),
+        ("Education",      "school"),
+        ("Rent",           "home"),
+        ("Savings",        "savings"),
+        ("Other Expense",  "payments"),
     ]
-    for name, typ, icon in cats:
+    for name, icon in cats:
         cur.execute(
-            "INSERT IGNORE INTO categories (name, type, icon) VALUES (%s,%s,%s)",
-            (name, typ, icon)
+            "INSERT IGNORE INTO categories (name, icon) VALUES (%s,%s)",
+            (name, icon)
         )
     conn.commit()
     print(f"   Seeded {len(cats)} default categories.")
@@ -124,45 +117,44 @@ else:
 print("\n[3] Checking user accounts...")
 
 ACCOUNTS = [
-    ("Babs",     "0557817461",     "11558800"),   # Admin
-    ("Halima",   "0551222845",     "12345678"),   # Admin
-    ("Baba",     "+233205390602",  "11558800"),
-    ("Abdallah", "0205390602",     "11558800"),
-    ("Adam",     "+233244468202",  "123456789"),
+    ("Babs",     "babs",     "11558800"),
+    ("Halima",   "halima",   "12345678"),
+    ("Baba",     "baba",     "11558800"),
+    ("Abdallah", "abdallah", "11558800"),
+    ("Adam",     "adam",     "123456789"),
 ]
 
-for name, phone, password in ACCOUNTS:
-    cur.execute("SELECT id, password FROM users WHERE phone = %s", (phone,))
+for name, username, password in ACCOUNTS:
+    cur.execute("SELECT id, password FROM users WHERE username = %s", (username,))
     user = cur.fetchone()
 
     if user is None:
         # Insert new user
         h = hash_password(password)
         cur.execute(
-            "INSERT INTO users (name, phone, password) VALUES (%s,%s,%s)",
-            (name, phone, h)
+            "INSERT INTO users (name, username, password) VALUES (%s,%s,%s)",
+            (name, username, h)
         )
         conn.commit()
-        print(f"   CREATED  {name} ({phone})")
+        print(f"   CREATED  {name} ({username})")
     else:
         # Check if password verifies correctly
         if verify_password(password, user["password"]):
-            print(f"   OK       {name} ({phone}) — login works")
+            print(f"   OK       {name} ({username}) — login works")
         else:
             # Password is stored wrong — re-hash it
             h = hash_password(password)
             cur.execute("UPDATE users SET password=%s WHERE id=%s", (h, user["id"]))
             conn.commit()
-            # Verify again
             ok = verify_password(password, h)
-            print(f"   FIXED    {name} ({phone}) — re-hashed, verify={ok}")
+            print(f"   FIXED    {name} ({username}) — re-hashed, verify={ok}")
 
 # ── 4. Final summary ───────────────────────────────────────────────────
 print("\n[4] Final state:")
 cur.execute("SHOW TABLES")
 tbl_rows = cur.fetchall()
 tables_list = [list(r.values())[0] for r in tbl_rows]
-required = ["users","categories","incomes","expenses","budgets","recurring_transactions"]
+required = ["users","categories","expenses","budgets","recurring_transactions"]
 for t in required:
     status = "OK" if t in tables_list else "MISSING"
     print(f"   {status:8} {t}")
