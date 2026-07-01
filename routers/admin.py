@@ -1,8 +1,13 @@
 """
-Admin Router — restricted to authorised admin usernames only.
+Admin Router — PostgreSQL version.
+MySQL date functions replaced with PostgreSQL equivalents:
+  DATE_SUB(NOW(), INTERVAL 30 DAY)  →  NOW() - INTERVAL '30 days'
+  DATE_SUB(CURDATE(), INTERVAL 6 MONTH) → CURRENT_DATE - INTERVAL '6 months'
+  LEFT(date, 7) → TO_CHAR(date, 'YYYY-MM')
 """
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel as PydanticModel, Field
+import psycopg2.extras
 from database import get_db_connection
 from auth import get_current_user
 import logging
@@ -10,21 +15,19 @@ import logging
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["Admin"])
 
-# ── Authorised admin usernames ─────────────────────────────────────────────────
 ADMIN_USERNAMES = {"Baba", "Hali"}
 
 
 def _require_admin(user_id: int = Depends(get_current_user)) -> int:
-    """Allow access only if the logged-in user's username is in ADMIN_USERNAMES."""
     conn = get_db_connection()
-    cur  = conn.cursor(dictionary=True)
+    cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
     try:
         cur.execute("SELECT username FROM users WHERE id = %s", (user_id,))
         row = cur.fetchone()
         if not row or row["username"] not in ADMIN_USERNAMES:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Admin access restricted. Contact system administrator.",
+                detail="Admin access restricted.",
             )
         return user_id
     finally:
@@ -34,41 +37,38 @@ def _require_admin(user_id: int = Depends(get_current_user)) -> int:
 
 @router.get("/admin/overview")
 def admin_overview(admin_id: int = Depends(_require_admin)):
-    """High-level platform statistics."""
     conn = get_db_connection()
-    cur = conn.cursor(dictionary=True)
+    cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
     try:
         cur.execute("SELECT COUNT(*) AS total FROM users")
         total_users = cur.fetchone()["total"]
 
-        cur.execute("""
-            SELECT COUNT(*) AS cnt FROM users
-            WHERE created_at >= DATE_SUB(NOW(), INTERVAL 30 DAY)
-        """)
+        cur.execute("SELECT COUNT(*) AS cnt FROM users WHERE created_at >= NOW() - INTERVAL '30 days'")
         new_users_30d = cur.fetchone()["cnt"]
 
-        cur.execute("SELECT COUNT(*) AS cnt, COALESCE(SUM(amount),0) AS total FROM expenses")
-        exp = cur.fetchone()
-        cur.execute("SELECT COUNT(*) AS cnt, COALESCE(SUM(amount),0) AS total FROM budgets")
-        bud = cur.fetchone()
+        cur.execute("SELECT COUNT(*) AS cnt, COALESCE(SUM(amount), 0) AS total FROM expenses")
+        exp = dict(cur.fetchone())
+
+        cur.execute("SELECT COUNT(*) AS cnt, COALESCE(SUM(amount), 0) AS total FROM budgets")
+        bud = dict(cur.fetchone())
 
         cur.execute("""
             SELECT c.name AS category, SUM(e.amount) AS total, COUNT(e.id) AS count
             FROM expenses e JOIN categories c ON e.category_id = c.id
             GROUP BY c.id, c.name ORDER BY total DESC LIMIT 5
         """)
-        top_cats = cur.fetchall()
+        top_cats = [dict(r) for r in cur.fetchall()]
         for r in top_cats:
             r["total"] = float(r["total"])
 
         cur.execute("""
-            SELECT LEFT(date, 7) AS month, SUM(amount) AS expense
+            SELECT TO_CHAR(date, 'YYYY-MM') AS month, SUM(amount) AS expense
             FROM expenses
-            WHERE date >= DATE_SUB(CURDATE(), INTERVAL 6 MONTH)
-            GROUP BY LEFT(date, 7)
+            WHERE date >= CURRENT_DATE - INTERVAL '6 months'
+            GROUP BY TO_CHAR(date, 'YYYY-MM')
             ORDER BY month
         """)
-        monthly_trend = cur.fetchall()
+        monthly_trend = [dict(r) for r in cur.fetchall()]
         for r in monthly_trend:
             r["expense"] = float(r["expense"])
 
@@ -76,17 +76,17 @@ def admin_overview(admin_id: int = Depends(_require_admin)):
             SELECT id, name, username, created_at
             FROM users ORDER BY created_at DESC LIMIT 5
         """)
-        recent_users = cur.fetchall()
+        recent_users = [dict(r) for r in cur.fetchall()]
         for r in recent_users:
             r["created_at"] = str(r["created_at"])
 
         cur.execute("""
             SELECT u.id, u.name, u.username,
-                   (SELECT COUNT(*) FROM expenses WHERE user_id=u.id) AS expense_count,
-                   (SELECT COALESCE(SUM(amount),0) FROM expenses WHERE user_id=u.id) AS total_expense
+                   (SELECT COUNT(*) FROM expenses WHERE user_id = u.id) AS expense_count,
+                   (SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE user_id = u.id) AS total_expense
             FROM users u ORDER BY u.id
         """)
-        user_stats = cur.fetchall()
+        user_stats = [dict(r) for r in cur.fetchall()]
         for r in user_stats:
             r["total_expense"] = float(r["total_expense"])
 
@@ -115,16 +115,16 @@ def admin_overview(admin_id: int = Depends(_require_admin)):
 @router.get("/admin/users")
 def admin_list_users(admin_id: int = Depends(_require_admin)):
     conn = get_db_connection()
-    cur = conn.cursor(dictionary=True)
+    cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
     try:
         cur.execute("""
             SELECT u.id, u.name, u.username, u.created_at,
-                   (SELECT COUNT(*) FROM expenses WHERE user_id=u.id) AS expenses,
-                   (SELECT COUNT(*) FROM budgets  WHERE user_id=u.id) AS budgets,
-                   (SELECT COALESCE(SUM(amount),0) FROM expenses WHERE user_id=u.id) AS total_expense
+                   (SELECT COUNT(*) FROM expenses WHERE user_id = u.id) AS expenses,
+                   (SELECT COUNT(*) FROM budgets  WHERE user_id = u.id) AS budgets,
+                   (SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE user_id = u.id) AS total_expense
             FROM users u ORDER BY u.created_at DESC
         """)
-        users = cur.fetchall()
+        users = [dict(r) for r in cur.fetchall()]
         for u in users:
             u["created_at"]    = str(u["created_at"])
             u["total_expense"] = float(u["total_expense"])
@@ -137,7 +137,7 @@ def admin_list_users(admin_id: int = Depends(_require_admin)):
 @router.delete("/admin/users/{uid}")
 def admin_delete_user(uid: int, admin_id: int = Depends(_require_admin)):
     conn = get_db_connection()
-    cur  = conn.cursor(dictionary=True)
+    cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
     try:
         cur.execute("SELECT username FROM users WHERE id = %s", (uid,))
         target = cur.fetchone()
@@ -168,18 +168,19 @@ class UserCreate(PydanticModel):
 def admin_create_user(body: UserCreate, admin_id: int = Depends(_require_admin)):
     from auth import hash_password
     conn = get_db_connection()
-    cur = conn.cursor(dictionary=True)
+    cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
     try:
         cur.execute("SELECT id FROM users WHERE username = %s", (body.username,))
         if cur.fetchone():
             raise HTTPException(status_code=409, detail="Username already registered.")
         hashed = hash_password(body.password)
         cur.execute(
-            "INSERT INTO users (name, username, password) VALUES (%s, %s, %s)",
+            "INSERT INTO users (name, username, password) VALUES (%s, %s, %s) RETURNING id",
             (body.name, body.username, hashed),
         )
+        new_id = cur.fetchone()["id"]
         conn.commit()
-        return {"success": True, "id": cur.lastrowid}
+        return {"success": True, "id": new_id}
     except HTTPException:
         raise
     except Exception as e:

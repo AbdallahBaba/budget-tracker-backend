@@ -1,10 +1,12 @@
 """
-Dashboard Router — income removed, budgets use start_date/end_date.
+Dashboard Router — PostgreSQL version.
+Uses CURRENT_DATE instead of MySQL's CURDATE().
+Subdate replaced with interval arithmetic.
 """
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException
+import psycopg2.extras
 from database import get_db_connection
 from auth import get_current_user
-from datetime import date
 import logging
 
 logger = logging.getLogger(__name__)
@@ -13,21 +15,17 @@ router = APIRouter(tags=["dashboard"])
 
 @router.get("/dashboard")
 async def get_dashboard(user_id: int = Depends(get_current_user)):
-    """Get dashboard summary for the current period (active budgets only)."""
     conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
-
+    cursor = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
     try:
-        today = date.today().isoformat()
-
-        # ── Total expense (all time visible in last 30 days for home display) ──
-        cursor.execute("""
-            SELECT COALESCE(SUM(amount), 0) AS total FROM expenses
-            WHERE user_id = %s
-        """, (user_id,))
+        # Total expense (all time)
+        cursor.execute(
+            "SELECT COALESCE(SUM(amount), 0) AS total FROM expenses WHERE user_id = %s",
+            (user_id,)
+        )
         total_expense = float(cursor.fetchone()["total"])
 
-        # ── Recent 10 expense transactions ──
+        # Recent 10 transactions
         cursor.execute("""
             SELECT e.id, e.amount, e.date, e.note,
                    c.name AS category_name, c.icon AS category_icon
@@ -37,12 +35,12 @@ async def get_dashboard(user_id: int = Depends(get_current_user)):
             ORDER BY e.date DESC, e.created_at DESC
             LIMIT 10
         """, (user_id,))
-        recent = cursor.fetchall()
+        recent = [dict(r) for r in cursor.fetchall()]
         for r in recent:
             r["amount"] = float(r["amount"])
             r["date"]   = str(r["date"])
 
-        # ── Budget overview (active budgets only) ──
+        # Budget overview (active only)
         cursor.execute("""
             SELECT
                 COUNT(b.id) AS total_budgets,
@@ -56,72 +54,65 @@ async def get_dashboard(user_id: int = Depends(get_current_user)):
                 ), 0) AS total_spent
             FROM budgets b
             WHERE b.user_id = %s
-              AND b.start_date <= %s
-              AND b.end_date >= %s
-        """, (user_id, today, today))
-        budget_info = cursor.fetchone()
+              AND b.start_date <= CURRENT_DATE
+              AND b.end_date   >= CURRENT_DATE
+        """, (user_id,))
+        budget_info = dict(cursor.fetchone())
 
-        # ── Per-category budget details (active budgets) ──
+        # Per-category budget details (active)
         cursor.execute("""
-            SELECT
-                b.id,
-                b.category_id,
-                b.start_date,
-                b.end_date,
-                b.alert_threshold,
-                c.name  AS category_name,
-                c.icon  AS category_icon,
-                b.amount AS budget_amount,
+            SELECT b.id, b.category_id, b.start_date, b.end_date, b.alert_threshold,
+                   c.name AS category_name, c.icon AS category_icon,
+                   b.amount AS budget_amount,
+                   COALESCE(
+                       (SELECT SUM(e.amount) FROM expenses e
+                        WHERE e.user_id = b.user_id
+                          AND e.category_id = b.category_id
+                          AND e.date BETWEEN b.start_date AND b.end_date),
+                       0
+                   ) AS spent
+            FROM budgets b
+            LEFT JOIN categories c ON b.category_id = c.id
+            WHERE b.user_id = %s
+              AND b.start_date <= CURRENT_DATE
+              AND b.end_date   >= CURRENT_DATE
+            ORDER BY (
                 COALESCE(
-                    (SELECT SUM(e.amount)
-                     FROM expenses e
+                    (SELECT SUM(e.amount) FROM expenses e
                      WHERE e.user_id = b.user_id
                        AND e.category_id = b.category_id
                        AND e.date BETWEEN b.start_date AND b.end_date),
                     0
-                ) AS spent
-            FROM budgets b
-            LEFT JOIN categories c ON b.category_id = c.id
-            WHERE b.user_id = %s
-              AND b.start_date <= %s
-              AND b.end_date >= %s
-            ORDER BY (spent / b.amount) DESC
-        """, (user_id, today, today))
-        budget_details_raw = cursor.fetchall()
+                ) / b.amount
+            ) DESC
+        """, (user_id,))
         budget_details = []
-        for bd in budget_details_raw:
-            d = {
-                **bd,
-                "budget_amount": float(bd["budget_amount"]),
-                "spent":         float(bd["spent"]),
-                "start_date":    str(bd["start_date"]),
-                "end_date":      str(bd["end_date"]),
-            }
+        for bd in cursor.fetchall():
+            d = dict(bd)
+            d["budget_amount"] = float(d["budget_amount"])
+            d["spent"]         = float(d["spent"])
+            d["start_date"]    = str(d["start_date"])
+            d["end_date"]      = str(d["end_date"])
             budget_details.append(d)
 
         overspent = [bd for bd in budget_details if bd["spent"] > bd["budget_amount"]]
 
-        # ── Expense breakdown by category (all time) ──
+        # Expense breakdown by category
         cursor.execute("""
-            SELECT
-                c.name  AS category,
-                c.icon  AS icon,
-                SUM(e.amount) AS amount,
-                COUNT(e.id)   AS count
+            SELECT c.name AS category, c.icon AS icon,
+                   SUM(e.amount) AS amount, COUNT(e.id) AS count
             FROM expenses e
             LEFT JOIN categories c ON e.category_id = c.id
             WHERE e.user_id = %s
             GROUP BY e.category_id, c.name, c.icon
             ORDER BY amount DESC
         """, (user_id,))
-        expense_breakdown = cursor.fetchall()
+        expense_breakdown = [dict(r) for r in cursor.fetchall()]
         for eb in expense_breakdown:
             eb["amount"] = float(eb["amount"])
 
         return {
-            "summary": {
-                "total_expense": total_expense,
-            },
+            "summary": {"total_expense": total_expense},
             "recent_transactions": recent,
             "budget_overview": {
                 "total_budgets":       budget_info["total_budgets"],
@@ -134,10 +125,7 @@ async def get_dashboard(user_id: int = Depends(get_current_user)):
         }
     except Exception as e:
         logger.error(f"Error fetching dashboard: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to fetch dashboard",
-        )
+        raise HTTPException(status_code=500, detail="Failed to fetch dashboard")
     finally:
         cursor.close()
         conn.close()
@@ -150,57 +138,37 @@ async def get_budget_report(
     to_date: str = None,
     category_id: int = None,
 ):
-    """
-    Budget report — sorted by budget period start, then category name.
-    Optionally filter by date range (overlapping budgets) and category.
-    Columns: Budget Period, Category (lineup), Budget Amount, Expenses, Balance.
-    """
     conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
-
+    cursor = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
     try:
-        # Build dynamic WHERE clause
         conditions = ["b.user_id = %s"]
         params     = [user_id]
-
         if from_date:
-            conditions.append("b.end_date >= %s")
-            params.append(from_date)
+            conditions.append("b.end_date >= %s"); params.append(from_date)
         if to_date:
-            conditions.append("b.start_date <= %s")
-            params.append(to_date)
+            conditions.append("b.start_date <= %s"); params.append(to_date)
         if category_id:
-            conditions.append("b.category_id = %s")
-            params.append(category_id)
+            conditions.append("b.category_id = %s"); params.append(category_id)
 
         where = " AND ".join(conditions)
-
         cursor.execute(f"""
-            SELECT
-                b.id,
-                b.start_date,
-                b.end_date,
-                b.amount        AS budget_amount,
-                b.alert_threshold,
-                c.name          AS category_name,
-                c.icon          AS category_icon,
-                COALESCE(
-                    (SELECT SUM(e.amount)
-                     FROM expenses e
-                     WHERE e.user_id = b.user_id
-                       AND e.category_id = b.category_id
-                       AND e.date BETWEEN b.start_date AND b.end_date),
-                    0
-                ) AS expenses
+            SELECT b.id, b.start_date, b.end_date, b.amount AS budget_amount,
+                   b.alert_threshold, c.name AS category_name, c.icon AS category_icon,
+                   COALESCE(
+                       (SELECT SUM(e.amount) FROM expenses e
+                        WHERE e.user_id = b.user_id
+                          AND e.category_id = b.category_id
+                          AND e.date BETWEEN b.start_date AND b.end_date),
+                       0
+                   ) AS expenses
             FROM budgets b
             LEFT JOIN categories c ON b.category_id = c.id
             WHERE {where}
             ORDER BY b.start_date ASC, b.end_date ASC, c.name ASC
         """, params)
 
-        rows = cursor.fetchall()
         report_lines = []
-        for r in rows:
+        for r in cursor.fetchall():
             budget_amount = float(r["budget_amount"])
             expenses      = float(r["expenses"])
             balance       = budget_amount - expenses
@@ -219,25 +187,21 @@ async def get_budget_report(
                 "overspent":       expenses > budget_amount,
             })
 
-        # ── Summary totals ──
-        total_budget   = sum(r["budget_amount"] for r in report_lines)
-        total_expenses = sum(r["expenses"]      for r in report_lines)
-        total_balance  = total_budget - total_expenses
+        total_budget    = sum(r["budget_amount"] for r in report_lines)
+        total_expenses  = sum(r["expenses"]      for r in report_lines)
         overspent_count = sum(1 for r in report_lines if r["overspent"])
 
-        # ── Fetch available categories for filter dropdown ──
         cursor.execute(
-            "SELECT id, name, icon FROM categories WHERE user_id = %s ORDER BY name",
-            (user_id,)
+            "SELECT id, name, icon FROM categories WHERE user_id = %s ORDER BY name", (user_id,)
         )
-        categories = cursor.fetchall()
+        categories = [dict(r) for r in cursor.fetchall()]
 
         return {
             "report": report_lines,
             "summary": {
                 "total_budget":    total_budget,
                 "total_expenses":  total_expenses,
-                "total_balance":   total_balance,
+                "total_balance":   total_budget - total_expenses,
                 "budget_count":    len(report_lines),
                 "overspent_count": overspent_count,
             },
@@ -245,10 +209,7 @@ async def get_budget_report(
         }
     except Exception as e:
         logger.error(f"Error fetching budget report: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to fetch budget report",
-        )
+        raise HTTPException(status_code=500, detail="Failed to fetch budget report")
     finally:
         cursor.close()
         conn.close()

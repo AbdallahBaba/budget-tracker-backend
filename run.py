@@ -1,8 +1,7 @@
 """
 Budget Tracker Backend — startup script.
 
-Local:  python run.py              → http://0.0.0.0:8000
-Cloud:  PORT env variable is used automatically (Railway, Render, etc.)
+Run with:  python run.py   →  http://0.0.0.0:8000
 """
 import os
 import uvicorn

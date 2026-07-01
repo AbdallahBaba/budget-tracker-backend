@@ -1,85 +1,65 @@
 """
-Categories Router
-Categories are now user-specific (each user manages their own expense categories).
+Categories Router — PostgreSQL version.
 """
 from fastapi import APIRouter, Depends, HTTPException, status
+import psycopg2.extras
 from database import get_db_connection
 from auth import get_current_user
 import logging
 
 logger = logging.getLogger(__name__)
-
 router = APIRouter(tags=["categories"])
 
 
 @router.get("/categories", response_model=list)
 async def get_categories(user_id: int = Depends(get_current_user)):
-    """Get all categories for the current user (expense type only)."""
     conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
+    cursor = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
     try:
         cursor.execute(
             "SELECT id, name, icon FROM categories WHERE user_id = %s ORDER BY name",
             (user_id,),
         )
-        return cursor.fetchall()
+        return [dict(r) for r in cursor.fetchall()]
     except Exception as e:
         logger.error(f"Error fetching categories: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to fetch categories",
-        )
+        raise HTTPException(status_code=500, detail="Failed to fetch categories")
     finally:
         cursor.close()
         conn.close()
 
 
 @router.post("/categories", response_model=dict)
-async def create_category(
-    name: str,
-    icon: str = "💸",
-    user_id: int = Depends(get_current_user),
-):
-    """Create a new expense category for the current user."""
+async def create_category(name: str, icon: str = "💸", user_id: int = Depends(get_current_user)):
     conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
+    cursor = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
     try:
-        # Check for duplicate name for this user
         cursor.execute(
             "SELECT id FROM categories WHERE user_id = %s AND LOWER(name) = LOWER(%s)",
             (user_id, name),
         )
         if cursor.fetchone():
             raise HTTPException(status_code=409, detail="Category name already exists.")
-
         cursor.execute(
-            "INSERT INTO categories (user_id, name, icon) VALUES (%s, %s, %s)",
+            "INSERT INTO categories (user_id, name, icon) VALUES (%s, %s, %s) RETURNING id",
             (user_id, name, icon),
         )
+        new_id = cursor.fetchone()["id"]
         conn.commit()
-        return {"success": True, "id": cursor.lastrowid}
+        return {"success": True, "id": new_id}
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"Error creating category: {e}")
         conn.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to create category",
-        )
+        raise HTTPException(status_code=500, detail="Failed to create category")
     finally:
         cursor.close()
         conn.close()
 
 
 @router.put("/categories/{category_id}", response_model=dict)
-async def update_category(
-    category_id: int,
-    name: str,
-    icon: str = "💸",
-    user_id: int = Depends(get_current_user),
-):
-    """Update a category (only owner can update)."""
+async def update_category(category_id: int, name: str, icon: str = "💸", user_id: int = Depends(get_current_user)):
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
@@ -96,27 +76,19 @@ async def update_category(
     except Exception as e:
         logger.error(f"Error updating category: {e}")
         conn.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to update category",
-        )
+        raise HTTPException(status_code=500, detail="Failed to update category")
     finally:
         cursor.close()
         conn.close()
 
 
 @router.delete("/categories/{category_id}", response_model=dict)
-async def delete_category(
-    category_id: int,
-    user_id: int = Depends(get_current_user),
-):
-    """Delete a category (only owner can delete)."""
+async def delete_category(category_id: int, user_id: int = Depends(get_current_user)):
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
         cursor.execute(
-            "DELETE FROM categories WHERE id = %s AND user_id = %s",
-            (category_id, user_id),
+            "DELETE FROM categories WHERE id = %s AND user_id = %s", (category_id, user_id)
         )
         conn.commit()
         if cursor.rowcount == 0:
@@ -127,10 +99,7 @@ async def delete_category(
     except Exception as e:
         logger.error(f"Error deleting category: {e}")
         conn.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to delete category",
-        )
+        raise HTTPException(status_code=500, detail="Failed to delete category")
     finally:
         cursor.close()
         conn.close()
